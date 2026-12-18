@@ -203,7 +203,7 @@ describe("guided prompt completion from investigation records", () => {
     for (const evidence of [
       ARTIFACT_COMPARISON_EXAMPLE.left,
       inspectionEvidence,
-      PROCESS_CAPTURE_REFERENCE,
+      structuredClone(PROCESS_CAPTURE_REFERENCE),
       invalidCapture,
       invalidInventory,
     ])
@@ -227,17 +227,22 @@ describe("guided prompt completion from investigation records", () => {
     onTestFinished(() => {
       parses.mockRestore();
     });
-    expect(await completion.complete("capture", "ev_")).toEqual([
-      PROCESS_CAPTURE_REFERENCE.evidence_id,
-    ]);
+    const id = PROCESS_CAPTURE_REFERENCE.evidence_id;
+    expect(await completion.complete("capture", "ev_")).toEqual([id]);
+    expect(await completion.complete("capture", id)).toEqual([id]);
+    expect(
+      await completion.complete("capture", invalidCapture.evidence_id),
+    ).toEqual([]);
     expect(parses).toHaveBeenCalledTimes(2);
     expect(parses).toHaveBeenCalledWith(invalidCapture);
-    expect(await completion.complete("manifest", "agm_")).toEqual([
+    expect(await completion.complete("manifest", "ＡＧＭ_")).toEqual([
       inventory.manifest.manifest_id,
     ]);
-    expect(await completion.complete("occurrence", "occ_")).toEqual(
+    expect(await completion.complete("occurrence", "ＯＣＣ_")).toEqual(
       inventory.occurrences.map(({ occurrence_id }) => occurrence_id),
     );
+    expect(await completion.complete("manifest", "agm_z")).toEqual([]);
+    expect(await completion.complete("occurrence", "occ_z")).toEqual([]);
     expect(await completion.complete("unknown", "unk_")).toEqual([
       unknown.value.unknown_id,
     ]);
