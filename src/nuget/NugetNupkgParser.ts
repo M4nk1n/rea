@@ -1,8 +1,8 @@
 import { addAbortListener } from "node:events";
-import { accountZipMemberRegion } from "../domain/zip/zipMemberRegion.js";
 import {
   decodeLimit,
   malformedInput,
+  truncatedInput,
   unrecognizedInput,
 } from "../domain/parseFailure.js";
 import { ZipReader, type Entry, type FileEntry } from "@zip.js/zip.js";
@@ -12,14 +12,15 @@ import {
   assertArtifactReadActive,
   ArtifactReaderFailure,
   RandomAccessZipReader,
+  checkZipPackageShortfall,
   zipDirectoryRecords,
   zipEntryNameLimitations,
   throwZipPackageFailure,
   ZIP_READER_OPTIONS,
   Zip64TailReader,
   zipEntryPath,
-  zipListingCoverage,
-  zipLocalRecord,
+  zipReaderListingCoverage,
+  zipListingRecord,
   isZipFileEntry,
   readBoundedZipMember,
   zipMemberSize,
@@ -37,7 +38,11 @@ import {
 } from "../domain/xmlDocument.js";
 import { decodeXmlPlistText } from "../domain/propertyListXmlText.js";
 import { zipLogicalPath } from "../domain/zipLogicalPath.js";
-import { hasZipSignature } from "../domain/zipPackageFormat.js";
+import { percentDecodeUrlPath } from "../domain/artifactPathSyntax.js";
+import {
+  hasZipSignature,
+  zipPackageTruncation,
+} from "../domain/zipPackageFormat.js";
 import {
   NUGET_NUPKG_FORMAT,
   nugetNupkgEntryRole,
@@ -130,7 +135,8 @@ const readMemberBytes = async (
 
 const resolvePackageTarget = (target: string): string | undefined => {
   const segments: string[] = [];
-  for (const segment of target.replaceAll("\\", "/").split("/")) {
+  const parts = target.replaceAll("\\", "/").split("/");
+  for (const segment of parts) {
     if (segment === "" || segment === ".") continue;
     if (segment === "..") {
       if (segments.pop() === undefined) return undefined;
@@ -138,7 +144,10 @@ const resolvePackageTarget = (target: string): string | undefined => {
     }
     segments.push(segment);
   }
-  return segments.length === 0 ? undefined : segments.join("/");
+  if (segments.length === 0) return undefined;
+  const last = parts.at(-1);
+  if (last === "" || last === "." || last === "..") segments.push("");
+  return segments.join("/");
 };
 
 interface OpcManifestTarget {
@@ -370,6 +379,37 @@ const parseNuspecDocument = (
 const opcPartNameKey = (name: string): string =>
   name.replace(/[A-Z]/gu, (letter) => letter.toLowerCase());
 
+const licenseFileLimitation = (
+  license: NuspecMetadata["license"],
+  contents: NugetNupkg["contents"],
+): string | undefined => {
+  if (license?.type !== "file") return undefined;
+  if (license.value === null) return "The declared license file path is empty.";
+  const path = zipLogicalPath(license.value).replace(/^\/+/u, "");
+  const key = opcPartNameKey(path);
+  let match: string | undefined;
+  let undecodablePath = false;
+  for (const member of contents) {
+    const lookupPath = percentDecodeUrlPath(member.path);
+    if (lookupPath === null) {
+      undecodablePath = true;
+      continue;
+    }
+    if (lookupPath.length !== path.length || opcPartNameKey(lookupPath) !== key)
+      continue;
+    if (match !== undefined)
+      return "The declared license file has multiple matching ZIP members after path normalization and ASCII case folding.";
+    match = lookupPath;
+  }
+  if (match === undefined)
+    return undecodablePath
+      ? "The declared license file could not be matched because one or more ZIP file paths could not be percent-decoded."
+      : "The declared license file has no matching path in the ZIP file inventory.";
+  if (match !== path)
+    return "The declared license file path differs from the inventoried path only by ASCII case.";
+  return undefined;
+};
+
 const findNuspec = (
   files: readonly { readonly entry: FileEntry; readonly name: string }[],
   targets: readonly OpcManifestTarget[] | undefined,
@@ -438,13 +478,25 @@ export const parseNugetNupkg = async (
       NUGET_NUPKG_FORMAT,
       "Selected artifact length disagrees with the retained bytes.",
     );
+  const truncation = await zipPackageTruncation(source.prefix, source.size);
+  if (truncation !== undefined)
+    throw truncatedInput(
+      NUGET_NUPKG_FORMAT,
+      `NuGet package ${truncation.reason}.`,
+      {
+        offset: 0,
+        field: "header",
+        extent: truncation.extent,
+      },
+    );
   if (!hasZipSignature(source.prefix))
     throw unrecognizedInput(
       NUGET_NUPKG_FORMAT,
       "Selected file is not a ZIP archive (NuGet .nupkg).",
     );
+  const zipSource = new RandomAccessZipReader(source, artifact.path);
   const reader = new ZipReader(
-    new Zip64TailReader(new RandomAccessZipReader(source, artifact.path)),
+    new Zip64TailReader(zipSource),
     ZIP_READER_OPTIONS,
   );
   const readLocalRange = (at: number, length: number): Promise<Uint8Array> =>
@@ -484,18 +536,21 @@ export const parseNugetNupkg = async (
         entries.push(entry);
       }
     } catch (cause: unknown) {
+      await checkZipPackageShortfall(
+        cause,
+        zipSource,
+        NUGET_NUPKG_FORMAT,
+        input.max_entries,
+        signal,
+      );
       return wrapZipFailure(cause);
     }
     assertArtifactReadActive(signal);
-    const directoryOffset = reader.directoryOffset;
-    const listing = zipListingCoverage(
-      directoryOffset === undefined
-        ? undefined
-        : await accountZipMemberRegion(
-            entries.map(zipLocalRecord),
-            directoryOffset,
-            readLocalRange,
-          ),
+    const listing = await zipReaderListingCoverage(
+      reader,
+      entries.map(zipListingRecord),
+      source.size,
+      readLocalRange,
     );
     limitations.push(...listing.limitations);
     const files: { entry: FileEntry; name: string }[] = [];
@@ -585,6 +640,8 @@ export const parseNugetNupkg = async (
       source: selected.source,
     };
     const decoded = parseNuspecDocument(nuspecBytes, limitations);
+    const licenseIssue = licenseFileLimitation(decoded.license, contents);
+    if (licenseIssue !== undefined) limitations.push(licenseIssue);
     if (
       decoded.identity !== null &&
       decoded.identity.id === null &&
